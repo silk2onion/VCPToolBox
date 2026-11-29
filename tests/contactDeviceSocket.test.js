@@ -7,6 +7,7 @@ const manifest=require('../Plugin/ContactUser/plugin-manifest.json');
 test('heartbeat tool -> PluginManager -> exact socket even with colliding TopicSponsor names -> durable receipt',async t=>{
  const socketKey=randomUUID();
  t.after(()=>manager.toolApprovalManager.shutdown());
+ t.after(()=>require('../modules/toolCallRecordStore').shutdown());
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'contact-e2e-')),server=http.createServer(),sockets=[];
  t.after(async()=>{sockets.forEach(ws=>ws.terminate());await hub.shutdown();await new Promise(r=>server.close(r));await contact.shutdown();fs.rmSync(dir,{recursive:true,force:true});});
  manager.buildVCPDescription=()=>{};

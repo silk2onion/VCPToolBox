@@ -15,7 +15,7 @@ function initialize(config,{pluginManager:manager}) {
     fs.mkdirSync(privateDir,{recursive:true,mode:0o700});
     const db=new (require('better-sqlite3'))(path.join(privateDir,'contact.sqlite'));
     pool=new ContactPool({db,bindings,nodes:()=>manager.webSocketServer?.getDistributedServerSnapshot() || [],
-      invoke:(ep,args)=>manager.processToolCall(ep.tool,args,null,ep.serverId)});
+      invoke:(ep,args)=>manager.processToolCall(ep.tool,args,null,null,{contactServerId:ep.serverId})});
     if(String(config.CONTACT_SHARED_TOPICS).toLowerCase() === "true") shared=new (require("./shared"))(pool);
     if(shared) pool.control=(peer,type,data)=>manager.webSocketServer?.sendSharedControl(peer,type,data);
     if(shared) pool.sendStream=(peer,frame)=>manager.webSocketServer?.sendSharedStream(peer,frame);

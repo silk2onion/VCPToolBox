@@ -5,9 +5,25 @@ import sys
 import json
 import os
 import time
+# --- Bilibili 域定向直连与代理友好协调 ---
+# 国内用户挂全局/系统代理（如 Clash 7890 端口）常导致 B站 API 误走海外节点触发 412 风控。
+# 通过规范注入 NO_PROXY，让发往 B站 域名的请求在代理环境下优先直连，同时保留海内外用户的自定义代理规则。
+bili_target_domains = ("bilibili.com", "bilivideo.com", "hdslb.com", "bvc.bilivideo.com")
+current_no_proxy = os.environ.get('NO_PROXY', os.environ.get('no_proxy', ''))
+if '*' not in current_no_proxy:
+    needed_domains = [d for d in bili_target_domains if d not in current_no_proxy]
+    if needed_domains:
+        new_no_proxy = f"{current_no_proxy},{','.join(needed_domains)}".strip(',')
+        os.environ['NO_PROXY'] = new_no_proxy
+        os.environ['no_proxy'] = new_no_proxy
+# ----------------------------------------------------
 import requests
 import logging
 import re
+import math
+import random
+import unicodedata
+from collections import defaultdict, deque
 # Removed FastMCP import
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -26,9 +42,10 @@ def get_ffmpeg_path():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     # BilibiliFetch.py 在 Plugin/BilibiliFetch/ 下，往上3层到项目根
     project_root = os.path.join(script_dir, '..', '..', '..')
+    ext = '.exe' if os.name == 'nt' else ''
     candidates = [
-        os.path.join(project_root, 'VCPChat', 'bin', 'ffmpeg.exe'),
-        os.path.join(project_root, 'VCPToolBox', 'bin', 'ffmpeg.exe'),
+        os.path.join(project_root, 'VCPChat', 'bin', f'ffmpeg{ext}'),
+        os.path.join(project_root, 'VCPToolBox', 'bin', f'ffmpeg{ext}'),
     ]
     for path in candidates:
         if os.path.isfile(path):
@@ -114,7 +131,158 @@ def getWbiKeys(headers: dict) -> tuple[str, str]:
         logging.error(f"Error getting WBI keys: {e}")
         return "", ""
 
+# --- Cookie Management ---
+
+def read_config_value(key: str, default: str = '', global_fallback: bool = True) -> str:
+    """从 config.env 文件读取指定键的值。支持热重载，并可选回退至全局 config.env。"""
+    try:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        # 1. 优先尝试读取插件目录下的 config.env
+        config_path = os.path.join(script_dir, 'config.env')
+        if os.path.exists(config_path):
+            with open(config_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith('#') or not line:
+                        continue
+                    if line.startswith(f"{key}="):
+                        return line[len(key)+1:].strip().strip('"')
+        
+        # 2. 回退尝试读取 VCP 根目录下的 config.env
+        if global_fallback:
+            global_path = os.path.abspath(os.path.join(script_dir, '..', '..', 'config.env'))
+            if os.path.exists(global_path):
+                with open(global_path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line.startswith('#') or not line:
+                            continue
+                        if line.startswith(f"{key}="):
+                            return line[len(key)+1:].strip().strip('"')
+    except Exception as e:
+        logging.warning(f"Failed to read {key} from config.env: {e}")
+    return default
+
+def get_config_priority(key: str, env_keys: list = None, default: str = '') -> str:
+    """
+    按照优先级获取配置项的值：
+    1. 插件目录下的本地 config.env 文件（最高优先级）
+    2. 系统环境变量（os.environ）
+    3. 全局 VCP 根目录下的 config.env 文件（回退）
+    4. 默认值
+    """
+    # 1. 尝试读取本地插件目录内的 config.env (关闭全局回退)
+    local_val = read_config_value(key, default='', global_fallback=False)
+    if local_val:
+        return local_val
+    if env_keys:
+        for env_key in env_keys:
+            local_val = read_config_value(env_key, default='', global_fallback=False)
+            if local_val:
+                return local_val
+
+    # 2. 尝试读取系统环境变量
+    if env_keys:
+        for env_key in env_keys:
+            env_val = os.environ.get(env_key)
+            if env_val:
+                return env_val
+    else:
+        env_val = os.environ.get(key)
+        if env_val:
+            return env_val
+
+    # 3. 尝试读取全局根目录的 config.env (开启全局回退)
+    global_val = read_config_value(key, default='', global_fallback=True)
+    if global_val:
+        return global_val
+    if env_keys:
+        for env_key in env_keys:
+            global_val = read_config_value(env_key, default='', global_fallback=True)
+            if global_val:
+                return global_val
+
+    return default
+
+class BilibiliCookieManager:
+    """
+    内联凭据管理器：协调浏览器热扩展缓存、局部 config.env 与全局回退。
+    实现原子读取、重试保护与 SESSDATA 优先动态合并。
+    """
+    def __init__(self):
+        self.script_dir = os.path.dirname(os.path.abspath(__file__))
+        self.cache_file = os.path.join(self.script_dir, '.cookies_cache')
+
+    def get_fresh_cookie(self) -> str:
+        """从本地隐藏缓存文件或 config.env 中构建最新的 Cookie 字符串。"""
+        sessdata_from_cache = ""
+        other_cookie = ""
+
+        if os.path.exists(self.cache_file):
+            for attempt in range(3):
+                try:
+                    with open(self.cache_file, "r", encoding="utf-8") as f:
+                        cache_data = json.load(f)
+                        sessdata_from_cache = cache_data.get("SESSDATA", "").strip()
+                        other_cookie = cache_data.get("BILIBILI_COOKIE", "").strip()
+                    break  # 读取成功
+                except Exception as e:
+                    if attempt < 2:
+                        time.sleep(0.05)  # 避让可能的写锁冲突
+                        continue
+                    cache_size = os.path.getsize(self.cache_file) if os.path.exists(self.cache_file) else -1
+                    logging.warning(
+                        f"Failed to read .cookies_cache after 3 attempts (size={cache_size}B). "
+                        f"Falling back to config.env. Error: {e}"
+                    )
+
+        # 若无缓存或缓存不全，多级回退到 config.env (优先局部，回退全局)
+        if not other_cookie:
+            other_cookie = get_config_priority('BILIBILI_COOKIE').strip().strip('"')
+
+        cookie_dict = {}
+        if other_cookie:
+            for part in other_cookie.split(';'):
+                part = part.strip()
+                if '=' in part:
+                    k, v = part.split('=', 1)
+                    cookie_dict[k.strip()] = v.strip()
+
+        # 浏览器扩展更新的 SESSDATA 具备最高优先级覆盖权
+        if sessdata_from_cache:
+            cookie_dict['SESSDATA'] = sessdata_from_cache
+
+        return "; ".join(f"{k}={v}" for k, v in cookie_dict.items())
+
+
+def build_bilibili_cookie() -> str:
+    """
+    构建完整的 B站 Cookie 字符串。
+    自闭环调度内联 BilibiliCookieManager，实现无外部依赖的热加载。
+    """
+    try:
+        manager = BilibiliCookieManager()
+        full_cookie = manager.get_fresh_cookie()
+        if "SESSDATA" in full_cookie:
+            logging.info("Cookie contains SESSDATA. Login-required APIs (AI subtitles) should work.")
+        else:
+            logging.warning("Cookie does NOT contain SESSDATA. Login-required APIs (AI subtitles) will fail with -101. "
+                            "Please ensure SESSDATA is included in BILIBILI_COOKIE.")
+        return full_cookie
+    except Exception as e:
+        logging.warning(f"Error building cookie via manager, falling back to static config: {e}")
+        other_cookie = get_config_priority('BILIBILI_COOKIE').strip().strip('"')
+        cookie_dict = {}
+        if other_cookie:
+            for part in other_cookie.split(';'):
+                part = part.strip()
+                if '=' in part:
+                    k, v = part.split('=', 1)
+                    cookie_dict[k.strip()] = v.strip()
+        return "; ".join(f"{k}={v}" for k, v in cookie_dict.items())
+
 # --- Helper Functions ---
+
 
 def extract_bvid_and_page(video_input: str) -> 'tuple[str | None, int]':
     """Extracts BV ID and page number from URL or direct input."""
@@ -131,6 +299,139 @@ def extract_bvid_and_page(video_input: str) -> 'tuple[str | None, int]':
         if match:
             bvid = match.group(1)
     return bvid, page
+
+
+def resolve_video_input(video_input: str, headers: dict | None = None) -> tuple[str, int]:
+    """Normalize BV and legacy av inputs to a canonical BV URL and page."""
+    bvid, page = extract_bvid_and_page(video_input)
+    if bvid:
+        suffix = f"?p={page}" if page > 1 else ""
+        return f"{BILIBILI_VIDEO_BASE_URL}{bvid}/{suffix}", page
+
+    aid_match = re.search(r'(?:^|[/=])av(\d+)(?=$|[/?&#])', video_input, re.IGNORECASE)
+    if not aid_match and re.fullmatch(r'\d+', video_input.strip()):
+        aid_match = re.fullmatch(r'(\d+)', video_input.strip())
+    if not aid_match:
+        raise ValueError(f"无法从输入提取有效的 B站 视频/链接（BV号或av号）: {video_input}")
+
+    aid = aid_match.group(1)
+    page_match = re.search(r'[?&]p=(\d+)', video_input)
+    page = int(page_match.group(1)) if page_match else 1
+    request_headers = headers or {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                      '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Referer': 'https://www.bilibili.com/',
+        'Accept': 'application/json, text/plain, */*',
+    }
+    try:
+        response = requests.get(VIEW_API_URL, params={'aid': aid}, headers=request_headers, timeout=10)
+        response.raise_for_status()
+        data = response.json()
+    except requests.RequestException as exc:
+        raise VideoInfoError(f"根据 av{aid} 查询视频信息失败: {exc}") from exc
+    except ValueError as exc:
+        raise VideoInfoError(f"根据 av{aid} 查询视频信息时，B站返回了无效响应") from exc
+
+    if not isinstance(data, dict):
+        raise VideoInfoError(f"根据 av{aid} 查询视频信息时，B站返回了无效响应")
+    metadata = data.get('data')
+    bvid = metadata.get('bvid') if isinstance(metadata, dict) else None
+    if data.get('code') != 0 or not isinstance(bvid, str) or not re.fullmatch(r'BV[0-9a-z]+', bvid, re.IGNORECASE):
+        raise VideoInfoError(
+            f"B站无法解析 av{aid}（API错误码: {data.get('code')}, "
+            f"信息: {data.get('message', '未知错误')}）"
+        )
+    logging.info(f"Resolved AID {aid} to BVID {bvid}, page: {page}")
+    suffix = f"?p={page}" if page > 1 else ""
+    return f"{BILIBILI_VIDEO_BASE_URL}{bvid}/{suffix}", page
+
+
+class VideoInfoError(RuntimeError):
+    """Both metadata endpoints failed to provide a usable CID."""
+
+
+def request_video_api(url: str, bvid: str, headers: dict) -> dict:
+    """Retain actionable API failures without exposing cookies or response bodies."""
+    try:
+        response = requests.get(url, params={'bvid': bvid}, headers=headers, timeout=10)
+    except requests.Timeout as exc:
+        raise VideoInfoError("请求超时（10秒）") from exc
+    except requests.exceptions.ProxyError as exc:
+        raise VideoInfoError("代理连接失败，请检查代理服务") from exc
+    except requests.exceptions.SSLError as exc:
+        raise VideoInfoError("TLS连接失败，请检查证书与网络") from exc
+    except requests.ConnectionError as exc:
+        raise VideoInfoError("网络连接失败，请检查网络与域名解析") from exc
+    except requests.RequestException as exc:
+        raise VideoInfoError(f"请求失败（{type(exc).__name__}）") from exc
+
+    if response.status_code != 200:
+        hint = "，请求被拒绝或限流，可稍后重试并检查网络出口" if response.status_code in (403, 412, 429) else ""
+        raise VideoInfoError(f"HTTP {response.status_code}{hint}")
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        content_type = response.headers.get('Content-Type', '未知')
+        raise VideoInfoError(f"HTTP 200，响应为无效JSON（Content-Type: {content_type}）") from exc
+    if not isinstance(payload, dict):
+        raise VideoInfoError("HTTP 200，JSON响应结构异常（预期为对象）")
+    if payload.get('code') != 0:
+        message = str(payload.get('message', '未知错误')).replace('\r', ' ').replace('\n', ' ')[:160]
+        raise VideoInfoError(f"HTTP 200，B站API code={payload.get('code')}，message={message}")
+    return payload
+
+
+def valid_video_id(value) -> str | None:
+    text = str(value)
+    return text if text.isascii() and text.isdigit() and text.strip('0') else None
+
+
+def fetch_video_info(bvid: str, page: int, headers: dict) -> dict:
+    """Try pagelist after any View failure, preserving both causes on failure."""
+    info = {'aid': None, 'cid': None, 'title': None, 'author': None}
+    failures = []
+    try:
+        payload = request_video_api(VIEW_API_URL, bvid, headers)
+        data = payload.get('data')
+        if not isinstance(data, dict):
+            raise VideoInfoError("响应data缺失或结构异常")
+        info['aid'] = valid_video_id(data.get('aid'))
+        info['title'] = data.get('title')
+        owner = data.get('owner')
+        info['author'] = owner.get('name') if isinstance(owner, dict) else None
+        # The top-level CID belongs to P1; select the requested page explicitly.
+        if page > 1:
+            pages = data.get('pages')
+            if isinstance(pages, list) and pages:
+                index = page - 1 if page <= len(pages) else 0
+                if isinstance(pages[index], dict):
+                    info['cid'] = valid_video_id(pages[index].get('cid'))
+        else:
+            info['cid'] = valid_video_id(data.get('cid'))
+        if not info['cid']:
+            raise VideoInfoError(f"响应缺少有效CID（P{page}）")
+        logging.info(f"Found AID: {info['aid']}, CID: {info['cid']} via View API")
+        return info
+    except VideoInfoError as exc:
+        failures.append(f"view: {exc}")
+        logging.warning(f"View API failed: {exc}; attempting pagelist for CID")
+
+    try:
+        payload = request_video_api(PAGELIST_API_URL, bvid, headers)
+        pages = payload.get('data')
+        if not isinstance(pages, list) or not pages:
+            raise VideoInfoError("响应分P列表为空或结构异常")
+        index = page - 1 if 0 < page <= len(pages) else 0
+        selected = pages[index]
+        info['cid'] = valid_video_id(selected.get('cid')) if isinstance(selected, dict) else None
+        if not info['cid']:
+            raise VideoInfoError(f"响应缺少有效CID（P{page}）")
+        logging.info(f"Found CID via pagelist fallback: {info['cid']} (page {page})")
+        return info
+    except VideoInfoError as exc:
+        failures.append(f"pagelist: {exc}")
+
+    raise VideoInfoError(f"无法获取视频CID（{bvid}，P{page}）。" + "；".join(failures))
 
 
 def get_cid_for_page(bvid: str, page: int, headers: dict) -> str | None:
@@ -167,6 +468,9 @@ def get_subtitle_json_string(bvid: str, user_cookie: str | None, lang_code: str 
     3. AI Summary API (data.model_result.subtitle) - Ultimate fallback
     Returns the subtitle content as a JSON string or '{"body":[]}' if none found or error.
     """
+    if user_cookie and 'SESSDATA' not in user_cookie:
+        logging.warning("BILIBILI_COOKIE does not contain 'SESSDATA'. AI Summary API (AI字幕) will likely fail with -101 (账号未登录).")
+
     logging.info(f"Attempting to fetch subtitles for BVID: {bvid}")
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0',
@@ -179,6 +483,13 @@ def get_subtitle_json_string(bvid: str, user_cookie: str | None, lang_code: str 
 
     aid, cid = None, None
     subtitles_from_apis = [] # List of subtitle objects from various APIs
+
+    wbi_keys_cached = None
+    def get_cached_wbi_keys():
+        nonlocal wbi_keys_cached
+        if wbi_keys_cached is None:
+            wbi_keys_cached = getWbiKeys(headers)
+        return wbi_keys_cached
 
     # --- Step 1: Get Video Info & Subtitles from View API ---
     try:
@@ -223,8 +534,9 @@ def get_subtitle_json_string(bvid: str, user_cookie: str | None, lang_code: str 
     # --- Step 3: Get Subtitles from Player WBI API ---
     try:
         logging.info("Step 3: Fetching subtitle list using WBI Player API...")
-        img_key, sub_key = getWbiKeys(headers)
-        wbi_params = {'cid': cid, 'bvid': bvid, 'isGaiaAvoided': 'false', 'web_location': '1315873'}
+        img_key, sub_key = get_cached_wbi_keys()
+        # 精简参数，移除 isGaiaAvoided 等硬编码参数，避免触发新版风控
+        wbi_params = {'cid': cid, 'bvid': bvid}
         if aid: wbi_params['aid'] = aid
         
         if img_key and sub_key:
@@ -240,39 +552,45 @@ def get_subtitle_json_string(bvid: str, user_cookie: str | None, lang_code: str 
                 subtitles_from_apis.extend(wbi_subs)
                 logging.info(f"Step 3: Found {len(wbi_subs)} subtitles via Player WBI API.")
         else:
-            logging.warning(f"Step 3: Player WBI API returned error {wbi_data.get('code')}")
+            logging.warning(f"Step 3: Player WBI API returned error {wbi_data.get('code')}: {wbi_data.get('message')}")
     except Exception as e:
         logging.warning(f"Step 3: Error fetching via Player WBI API: {e}")
 
     # --- Step 4: Language Selection & Fetch Content ---
     subtitle_url = None
     if subtitles_from_apis:
-        # Deduplicate by lan and prefer entries with subtitle_url
         subtitle_map = {}
         for sub in subtitles_from_apis:
             lan = sub.get('lan')
             url = sub.get('subtitle_url')
             if lan and url:
                 if url.startswith('//'): url = "https:" + url
-                # Prefer non-AI if multiple exist for same language?
-                # Actually B站 usually only has one per language code.
                 subtitle_map[lan] = url
 
         logging.info(f"Collected subtitle languages: {list(subtitle_map.keys())}")
 
-        # Selection logic
         selected_lan = None
+        # 获取所有 ai 开头的字幕语言标识，增强泛化兼容性
+        ai_lans = [l for l in subtitle_map.keys() if str(l).startswith('ai')]
+
+        # 1. 如果用户明确指定了语言且精确匹配
         if lang_code and lang_code in subtitle_map:
             selected_lan = lang_code
-        elif 'ai-zh' in subtitle_map:
-            selected_lan = 'ai-zh'
-        elif 'zh-CN' in subtitle_map:
-            selected_lan = 'zh-CN'
-        elif 'zh-Hans' in subtitle_map:
-            selected_lan = 'zh-Hans'
-        elif subtitle_map:
-            selected_lan = list(subtitle_map.keys())[0]
-            logging.warning(f"Preferred language not found, falling back to: {selected_lan}")
+        # 2. 如果用户指定了包含 ai 的语言，但没有精确匹配，则兜底给第一个找到的 ai 字幕
+        elif lang_code and str(lang_code).startswith('ai') and ai_lans:
+            selected_lan = ai_lans[0]
+        # 3. 智能回退优先级：ai-zh > 其他任意AI > zh-CN > zh-Hans > 任意第一个
+        elif not selected_lan:
+            if 'ai-zh' in subtitle_map:
+                selected_lan = 'ai-zh'
+            elif ai_lans:
+                selected_lan = ai_lans[0]
+            elif 'zh-CN' in subtitle_map:
+                selected_lan = 'zh-CN'
+            elif 'zh-Hans' in subtitle_map:
+                selected_lan = 'zh-Hans'
+            elif subtitle_map:
+                selected_lan = list(subtitle_map.keys())[0]
 
         if selected_lan:
             subtitle_url = subtitle_map[selected_lan]
@@ -281,16 +599,27 @@ def get_subtitle_json_string(bvid: str, user_cookie: str | None, lang_code: str 
     if subtitle_url:
         try:
             logging.info(f"Fetching subtitle content from: {subtitle_url}")
-            resp = requests.get(subtitle_url, headers=headers, timeout=15)
-            if resp.ok and 'body' in resp.json():
-                return resp.text
+            # 关键修复：获取静态 json 文件时，剥离 Cookie，避免 CDN 节点报跨域或 403 错误
+            static_headers = {
+                'User-Agent': headers.get('User-Agent', 'Mozilla/5.0'),
+                'Accept': 'application/json, text/plain, */*'
+            }
+            resp = requests.get(subtitle_url, headers=static_headers, timeout=15)
+            if resp.ok:
+                try:
+                    json_data = resp.json()
+                    if 'body' in json_data:
+                        return resp.text
+                except Exception as json_e:
+                    logging.warning(f"Failed to parse subtitle JSON from URL, trying raw text: {json_e}")
+                    return resp.text
         except Exception as e:
             logging.error(f"Error fetching subtitle content: {e}")
 
     # --- Step 5: Ultimate Fallback - AI Summary API ---
     logging.info("Step 5: No CC subtitles found, attempting AI Summary API...")
     try:
-        img_key, sub_key = getWbiKeys(headers)
+        img_key, sub_key = get_cached_wbi_keys()
         sum_params = {'cid': cid, 'bvid': bvid}
         if aid: sum_params['aid'] = aid
         
@@ -301,23 +630,37 @@ def get_subtitle_json_string(bvid: str, user_cookie: str | None, lang_code: str 
 
         sum_resp = requests.get(SUMMARY_API_URL, params=sum_params, headers=headers, timeout=15)
         sum_data = sum_resp.json()
-        if sum_data.get('code') == 0:
-            model_result = sum_data.get('data', {}).get('model_result', {})
-            ai_subs_list = model_result.get('subtitle', [])
-            if ai_subs_list and len(ai_subs_list) > 0:
-                part_subs = ai_subs_list[0].get('part_subtitle', [])
-                if part_subs:
-                    logging.info(f"Step 5: Found {len(part_subs)} AI transcript segments.")
-                    # Convert to standard CC format
-                    standard_body = []
-                    for item in part_subs:
-                        standard_body.append({
-                            'from': item.get('start_timestamp', 0),
-                            'to': item.get('end_timestamp', 0),
-                            'content': item.get('content', '')
-                        })
-                    return json.dumps({"body": standard_body}, ensure_ascii=False)
-        logging.warning("Step 5: AI Summary API did not return subtitles.")
+        sum_code = sum_data.get('code')
+        if sum_code == 0:
+            inner_code = sum_data.get('data', {}).get('code')
+            if inner_code == 1:
+                logging.warning("Step 5: AI Summary API returned data.code=1 (no speech detected / not yet summarized).")
+            elif inner_code == -1:
+                logging.warning("Step 5: AI Summary API returned data.code=-1 (unsupported content or API error).")
+            else:
+                model_result = sum_data.get('data', {}).get('model_result', {})
+                ai_subs_list = model_result.get('subtitle', [])
+                if ai_subs_list and len(ai_subs_list) > 0:
+                    part_subs = ai_subs_list[0].get('part_subtitle', [])
+                    if part_subs:
+                        logging.info(f"Step 5: Found {len(part_subs)} AI transcript segments.")
+                        # Convert to standard CC format
+                        standard_body = []
+                        for item in part_subs:
+                            standard_body.append({
+                                'from': item.get('start_timestamp', 0),
+                                'to': item.get('end_timestamp', 0),
+                                'content': item.get('content', '')
+                            })
+                        return json.dumps({"body": standard_body}, ensure_ascii=False)
+                logging.warning("Step 5: AI Summary API returned success but subtitle list is empty.")
+        elif sum_code == -101:
+            logging.warning("Step 5: AI Summary API returned -101 (account not logged in). SESSDATA credential required for AI transcript.")
+            return json.dumps({"body": [], "_error": "SESSDATA_EXPIRED"})
+        elif sum_code == -403:
+            logging.error("Step 5: AI Summary API returned -403 (访问权限不足). WBI signing may be invalid or cookie is missing/expired.")
+        else:
+            logging.warning(f"Step 5: AI Summary API returned code={sum_code}: {sum_data.get('message')}")
     except Exception as e:
         logging.warning(f"Step 5: Error fetching via AI Summary API: {e}")
 
@@ -326,32 +669,308 @@ def get_subtitle_json_string(bvid: str, user_cookie: str | None, lang_code: str 
 
 
 def resolve_short_url(url: str) -> str:
-    """Resolves b23.tv short URLs to long ones."""
-    if 'b23.tv' in url:
-        try:
-            # Use stream=True to follow redirects without downloading the body
-            resp = requests.get(url, allow_redirects=True, timeout=5, stream=True)
-            logging.info(f"Resolved short URL {url} to {resp.url}")
-            return resp.url
-        except Exception as e:
-            logging.error(f"Error resolving short URL {url}: {e}")
+    """Resolves b23.tv short URLs into canonical https://www.bilibili.com/video/BV... URLs."""
+    text = str(url or '').strip()
+    if 'b23.tv' not in text.lower():
+        return url
+
+    target_url = text
+    short_match = re.search(r'(?:https?://)?[^\s]*b23\.tv/[^\s]+', text, re.IGNORECASE)
+    if short_match:
+        target_url = short_match.group(0).rstrip('.,;!?)>]】」》"\'')
+    if not re.match(r'^https?://', target_url, re.IGNORECASE):
+        target_url = 'https://' + target_url
+
+    try:
+        short_headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        }
+        # Use stream=True inside a context manager to follow redirects and close the connection cleanly
+        with requests.get(target_url, headers=short_headers, allow_redirects=True, timeout=10, stream=True) as resp:
+            resolved = resp.url
+        logging.info(f"Resolved short URL {target_url} to {resolved}")
+
+        bv_match = (
+            re.search(r'bilibili\.com/(?:[^/?#]+/)*video/(BV[a-zA-Z0-9]+)', resolved, re.IGNORECASE)
+            or re.search(r'[?&]bvid=(BV[a-zA-Z0-9]+)', resolved, re.IGNORECASE)
+        )
+        if bv_match:
+            bvid = bv_match.group(1)
+            page_match = re.search(r'[?&]p=(\d+)', resolved)
+            page = int(page_match.group(1)) if page_match else 1
+            canonical = f"{BILIBILI_VIDEO_BASE_URL}{bvid}" + (f"?p={page}" if page > 1 else "")
+            if canonical != resolved:
+                logging.info(f"Converted short URL target to {canonical}")
+            return canonical
+        return resolved
+    except Exception as e:
+        logging.error(f"Error resolving short URL {target_url}: {e}")
     return url
 
-def fetch_danmaku(cid: str, num: int, headers: dict) -> list:
-    """Fetches danmaku (bullet comments) for a given cid."""
+DANMAKU_VIEW_URL = "https://api.bilibili.com/x/v2/dm/web/view"
+DANMAKU_SEGMENT_URL = "https://api.bilibili.com/x/v2/dm/web/seg.so"
+DANMAKU_XML_URL = "https://api.bilibili.com/x/v1/dm/list.so"
+DANMAKU_MERGE_WINDOW = 30
+
+
+class DanmakuResult(list):
+    """Keep the existing list contract while carrying collection/coverage information."""
+    def __init__(self, lines, summary, *, total_segments, completed_segments, warnings):
+        super().__init__(lines)
+        self.summary = summary
+        self.total_segments = total_segments
+        self.completed_segments = completed_segments
+        self.coverage_complete = total_segments > 0 and completed_segments == total_segments
+        self.warnings = tuple(warnings)
+
+
+def _protobuf_fields(data):
+    position = 0
+
+    def varint():
+        nonlocal position
+        value = 0
+        for shift in range(0, 70, 7):
+            if position >= len(data):
+                raise ValueError('truncated protobuf varint')
+            byte = data[position]
+            position += 1
+            if shift == 63 and byte > 1:
+                raise ValueError('protobuf varint overflow')
+            value |= (byte & 127) << shift
+            if not byte & 128:
+                return value
+        raise ValueError('invalid protobuf varint')
+
+    while position < len(data):
+        tag = varint()
+        number, wire = tag >> 3, tag & 7
+        if not number:
+            raise ValueError('invalid protobuf field number')
+        if wire == 0:
+            value = varint()
+        elif wire in (1, 2, 5):
+            size = varint() if wire == 2 else (8 if wire == 1 else 4)
+            end = position + size
+            if end > len(data):
+                raise ValueError('truncated protobuf field')
+            value, position = data[position:end], end
+        else:
+            raise ValueError('unsupported protobuf wire type')
+        yield number, wire, value
+
+
+def _parse_danmaku_segment(data):
+    entries = []
+    for number, wire, value in _protobuf_fields(data):
+        if number != 1 or wire != 2:
+            continue
+        fields = {(n, w): v for n, w, v in _protobuf_fields(value)}
+        text = fields.get((7, 2), b'').decode('utf-8', errors='replace').strip()
+        if not text:
+            continue
+        progress = fields.get((2, 0), 0)
+        # progress 是 int32 毫秒；负值在 varint 中以补码表示。
+        position = progress / 1000 if progress < (1 << 31) else None
+        dmid = fields.get((12, 2), b'').decode('utf-8', errors='replace')
+        dmid = dmid or str(fields.get((1, 0), 0))
+        entries.append({'time': position, 'text': text, 'id': dmid if dmid != '0' else ''})
+    return entries
+
+
+def _parse_danmaku_xml(data):
+    entries = []
+    for item in ET.fromstring(data).findall('d'):
+        if not item.text or not item.text.strip():
+            continue
+        fields = item.get('p', '').split(',')
+        try:
+            position = float(fields[0])
+            if not math.isfinite(position) or position < 0:
+                position = None
+        except ValueError:
+            position = None
+        entries.append({'time': position, 'text': item.text.strip(),
+                        'id': fields[7] if len(fields) > 7 and fields[7] != '0' else ''})
+    return entries
+
+
+def _normalize_danmaku(text):
+    # 参考 pakku：全半角、空格、尾标点归一；保留原文用于输出。
+    text = unicodedata.normalize('NFKC', text).casefold()
+    text = re.sub(r'\s+', ' ', text).strip()
+    text = re.sub(r'([\u3000-\u9fff]) (?=[\u3000-\u9fff])', r'\1', text)
+    trimmed = text.rstrip(' .,，。!?！？…~～、') or text
+    # 常见刷屏表达；数字组成的其他正文仍按原值比较。
+    if re.fullmatch(r'6{3,}', trimmed):
+        return '666'
+    if re.fullmatch(r'23{2,}', trimmed):
+        return '233'
+    return trimmed
+
+
+def _one_edit_apart(left, right):
+    """Conservative near-duplicate matching for longer text (at most one edit)."""
+    if min(len(left), len(right)) < 10 or abs(len(left) - len(right)) > 1:
+        return False
+    # 数值和否定词变化可能改变立场，交给独立组保留。
+    if re.findall(r'\d+|[不没无未非莫别]|\b(?:not|no|never)\b', left) != re.findall(
+            r'\d+|[不没无未非莫别]|\b(?:not|no|never)\b', right):
+        return False
+    if len(left) > len(right):
+        left, right = right, left
+    for index, (a, b) in enumerate(zip(left, right)):
+        if a != b:
+            return (left[index + 1:] == right[index + 1:] if len(left) == len(right)
+                    else left[index:] == right[index + 1:])
+    return True
+
+
+def _merge_danmaku(entries):
+    groups, active, seen_ids = [], deque(), set()
+    exact, fuzzy = defaultdict(set), defaultdict(set)
+
+    def keys(text):
+        return {(len(text), 'head', text[:2]), (len(text), 'tail', text[-2:])}
+
+    for entry in sorted(entries, key=lambda e: (e['time'] is None, e['time'] or 0)):
+        if entry['id']:
+            if entry['id'] in seen_ids:
+                continue
+            seen_ids.add(entry['id'])
+        position, text = entry['time'], _normalize_danmaku(entry['text'])
+        # 时间缺失时保留独立项，避免把未知时间的事件合并到一起。
+        if position is not None:
+            while active and position - groups[active[0]]['start'] > DANMAKU_MERGE_WINDOW:
+                old = active.popleft()
+                old_text = groups[old]['normalized']
+                exact[old_text].discard(old)
+                if not exact[old_text]:
+                    del exact[old_text]
+                for key in keys(old_text):
+                    fuzzy[key].discard(old)
+                    if not fuzzy[key]:
+                        del fuzzy[key]
+            candidates = set(exact.get(text, ()))
+            if not candidates and 10 <= len(text) <= 80:
+                for size in range(len(text) - 1, len(text) + 2):
+                    for side, part in [('head', text[:2]), ('tail', text[-2:])]:
+                        candidates.update(fuzzy.get((size, side, part), ()))
+                candidates = {i for i in candidates if _one_edit_apart(text, groups[i]['normalized'])}
+            if candidates:
+                group = groups[min(candidates)]
+                group['end'] = position
+                group['count'] += 1
+                continue
+        index = len(groups)
+        groups.append({'start': position, 'end': position, 'text': entry['text'],
+                       'normalized': text, 'count': 1})
+        if position is not None:
+            active.append(index)
+            exact[text].add(index)
+            if 9 <= len(text) <= 81:
+                for key in keys(text):
+                    fuzzy[key].add(index)
+    return groups
+
+
+def _danmaku_timestamp(position):
+    if position is None:
+        return '时间未知'
+    minutes, seconds = divmod(int(position), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f'{hours:02d}:{minutes:02d}:{seconds:02d}' if hours else f'{minutes:02d}:{seconds:02d}'
+
+
+def fetch_danmaku(cid: str, num: int, headers: dict, *, bvid: str | None = None) -> list:
+    """Fetch all available segments, merge nearby duplicates, then uniformly sample groups."""
     if not cid or num <= 0:
         return []
+    entries, warnings, failed = [], [], []
+    total = completed = 0
+    deadline = time.monotonic() + 40
+
+    def get_bytes(url, params):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('danmaku collection time budget exhausted')
+        response = requests.get(url, params=params, headers=headers, timeout=(3, min(8, remaining)))
+        response.raise_for_status()
+        return response.content
+
     try:
-        logging.info(f"Fetching up to {num} danmaku for CID: {cid}")
-        params = {'oid': cid}
-        resp = requests.get("https://api.bilibili.com/x/v1/dm/list.so", params=params, headers=headers, timeout=10)
-        content = resp.content.decode('utf-8', errors='ignore')
-        root = ET.fromstring(content)
-        danmaku_list = [d.text for d in root.findall('d') if d.text]
-        return danmaku_list[:num]
-    except Exception as e:
-        logging.error(f"Error fetching danmaku: {e}")
-        return []
+        metadata = get_bytes(DANMAKU_VIEW_URL, {'type': 1, 'oid': cid})
+        config = next((v for n, w, v in _protobuf_fields(metadata) if n == 4 and w == 2), None)
+        if config is None:
+            raise ValueError('missing danmaku segment configuration')
+        segment_config = {n: v for n, w, v in _protobuf_fields(config) if w == 0}
+        total = segment_config.get(2, 0)
+        # 部分视频的 total 固定为 100。只在这种情况下再查询所选 CID 的分 P 时长。
+        if total == 100 and bvid:
+            try:
+                payload = json.loads(get_bytes(PAGELIST_API_URL, {'bvid': bvid}))
+                pages = payload.get('data') if payload.get('code') == 0 else None
+                if not isinstance(pages, list):
+                    raise ValueError('invalid pagelist response')
+                duration = next((item.get('duration') for item in pages if isinstance(item, dict)
+                                 and str(item.get('cid')) == cid), None)
+                segment_ms = segment_config.get(1, 360000)
+                if segment_ms > 0 and isinstance(duration, int) and 0 < duration <= 10**7:
+                    total = math.ceil(duration * 1000 / segment_ms)
+            except (requests.RequestException, TimeoutError, ValueError, AttributeError) as error:
+                logging.warning('Could not refine danmaku segment count for CID %s: %s', cid, error)
+        if not 1 <= total <= 1000:
+            raise ValueError('invalid danmaku segment count')
+
+        def fetch_segment(index):
+            try:
+                data = get_bytes(DANMAKU_SEGMENT_URL, {'type': 1, 'oid': cid, 'segment_index': index})
+                return _parse_danmaku_segment(data), None
+            except Exception as error:
+                logging.warning('Danmaku segment %s/%s failed: %s', index, total, error)
+                return [], index
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            for segment_entries, failure in executor.map(fetch_segment, range(1, total + 1)):
+                entries.extend(segment_entries)
+                if failure is None:
+                    completed += 1
+                else:
+                    failed.append(failure)
+        if failed:
+            warnings.append(f'分段弹幕仅完成 {completed}/{total} 段，覆盖可能不完整')
+    except Exception as error:
+        logging.warning('Segmented danmaku unavailable for CID %s: %s', cid, error)
+        warnings.append('分段接口不可用，使用旧接口弹幕池，覆盖可能不完整')
+
+    if not total or failed or not completed:
+        try:
+            # 旧接口只补充缺失数据；同一时间/正文已在分段中出现的内容跳过。
+            response = requests.get(DANMAKU_XML_URL, params={'oid': cid}, headers=headers, timeout=8)
+            response.raise_for_status()
+            existing = {(e['time'], e['text']) for e in entries}
+            entries.extend(e for e in _parse_danmaku_xml(response.content)
+                           if (e['time'], e['text']) not in existing)
+        except Exception as error:
+            logging.warning('XML danmaku fallback failed for CID %s: %s', cid, error)
+            warnings.append('旧接口补充获取失败')
+
+    groups = _merge_danmaku(entries)
+    selected = random.sample(groups, num) if len(groups) > num else groups
+    selected = sorted(selected, key=lambda g: (g['start'] is None, g['start'] or 0))
+    lines = []
+    for group in selected:
+        stamp = _danmaku_timestamp(group['start'])
+        if group['end'] is not None and int(group['end']) != int(group['start']):
+            stamp += '~' + _danmaku_timestamp(group['end'])
+        count = f" （合并 {group['count']} 条）" if group['count'] > 1 else ''
+        lines.append(f"[{stamp}] {group['text']}{count}")
+    coverage = f'已读取全部 {total} 段当前可用弹幕' if completed == total and total else '已读取可用弹幕'
+    summary = f'{coverage}：获取 {len(entries)} 条，去重合并后 {len(groups)} 组，等概率随机选取 {len(lines)} 组，按视频时间排序。'
+    if warnings:
+        summary += '\n提示：' + '；'.join(warnings) + '。'
+    return DanmakuResult(lines, summary, total_segments=total, completed_segments=completed,
+                         warnings=warnings)
 
 def fetch_comments(aid: str, num: int, headers: dict) -> list:
     """Fetches hot comments for a given aid."""
@@ -463,7 +1082,13 @@ def fetch_hd_snapshot(bvid: str, cid: str, timestamp: float, img_dir: str, heade
     ]
 
     try:
-        result = subprocess.run(cmd, capture_output=True, timeout=30)
+        kwargs = {
+            'capture_output': True,
+            'timeout': 30
+        }
+        if os.name == 'nt':
+            kwargs['creationflags'] = 0x08000000 # subprocess.CREATE_NO_WINDOW
+        result = subprocess.run(cmd, **kwargs)
         if result.returncode == 0 and os.path.exists(out_path):
             size = os.path.getsize(out_path)
             logging.info(f"HD snapshot saved: {out_path} ({w}x{h}, {size}B)")
@@ -528,52 +1153,101 @@ def fetch_pbp(cid: str, aid: str = None, bvid: str = None) -> str:
         logging.error(f"Error fetching PBP: {e}")
         return ""
 
-def sanitize_filename(name: str) -> str:
-    """Sanitizes a string to be used as a filename/directory name."""
-    # Replace invalid characters with underscores
-    return re.sub(r'[\\/*?:"<>|]', '_', name).strip()
+def sanitize_filename(name: str, max_length: int = 80) -> str:
+    """
+    将外部文本清洗为安全的 Windows 文件名/目录名。
+
+    除 Windows 禁用字符外，同时移除控制字符、替换所有空白，并规避
+    尾随点/空格、保留设备名和过长路径段。截断时附加摘要以降低重名风险。
+    """
+    import unicodedata
+    original = unicodedata.normalize('NFC', str(name or ""))
+    # Windows 禁止 ASCII 控制字符及 \ / : * ? " < > |。
+    safe_name = re.sub(r'[\x00-\x1f\\/:*?"<>|]', '_', original)
+    # 不让标题中的普通空格、制表符或换行进入目录名。
+    safe_name = re.sub(r'\s+', '_', safe_name)
+    safe_name = re.sub(r'_+', '_', safe_name).strip(' ._')
+
+    # Windows 设备名即使带扩展名也不可作为文件或目录名。
+    reserved_names = {
+        'CON', 'PRN', 'AUX', 'NUL',
+        *(f'COM{i}' for i in range(1, 10)),
+        *(f'LPT{i}' for i in range(1, 10)),
+    }
+    if not safe_name or safe_name in {'.', '..'}:
+        safe_name = 'untitled'
+    if safe_name.split('.', 1)[0].upper() in reserved_names:
+        safe_name = f'_{safe_name}'
+
+    max_length = max(16, min(int(max_length), 120))
+    if len(safe_name) > max_length:
+        digest = md5(original.encode('utf-8', errors='replace')).hexdigest()[:10]
+        safe_name = f"{safe_name[:max_length - len(digest) - 1].rstrip(' ._')}_{digest}"
+
+    return safe_name.rstrip(' .') or 'untitled'
 
 def get_accessible_url(local_path: str) -> str:
     """Constructs an accessible URL for the image server."""
-    # VCP Image Server environment variables
-    var_http_url = os.environ.get('VarHttpUrl')
-    server_port = os.environ.get('SERVER_PORT')
-    image_key = os.environ.get('IMAGESERVER_IMAGE_KEY')
-    project_base_path = os.environ.get('PROJECT_BASE_PATH')
-    
-    if all([var_http_url, server_port, image_key, project_base_path]):
+    var_http_url = get_config_priority('VarHttpUrl', ['VAR_HTTP_URL', 'VarHttpUrl'], 'http://localhost')
+    var_https_url = get_config_priority('VarHttpsUrl', ['VAR_HTTPS_URL', 'VarHttpsUrl'], '')
+    use_public_url = str(get_config_priority('USE_PUBLIC_URL', ['USE_PUBLIC_URL'], 'false')).strip().lower() in ('true', '1')
+    server_port = get_config_priority('PORT', ['SERVER_PORT', 'PORT'], '6005')
+    image_key = get_config_priority('Image_Key', ['IMAGESERVER_IMAGE_KEY', 'Image_Key'])
+    project_base_path = get_config_priority('PROJECT_BASE_PATH', ['PROJECT_BASE_PATH'])
+    if not project_base_path:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        project_base_path = os.path.abspath(os.path.join(script_dir, '..', '..'))
+
+    public_base = str(var_https_url or var_http_url or '').strip().rstrip('/')
+    base_url = str(var_http_url or '').strip().rstrip('/')
+    has_base_config = bool(public_base) if use_public_url else bool(base_url and server_port)
+
+    if has_base_config and image_key and project_base_path:
         # Calculate relative path from PROJECT_BASE_PATH/image/
         try:
-            # Ensure the path separator is consistent for relpath
-            norm_local = os.path.normpath(local_path)
-            norm_base = os.path.normpath(os.path.join(project_base_path, 'image'))
-            
-            rel_path = os.path.relpath(norm_local, norm_base)
-            rel_path = rel_path.replace('\\', '/')
-            
-            # Construct the final URL with password key
-            return f"{var_http_url}:{server_port}/pw={image_key}/images/{rel_path}"
+            norm_local = os.path.abspath(os.path.normpath(local_path))
+            norm_base = os.path.abspath(os.path.normpath(os.path.join(project_base_path, 'image')))
+
+            # 防止异常路径通过 ".." 逃逸图片根目录。
+            if os.path.commonpath([norm_local, norm_base]) != norm_base:
+                raise ValueError(f"Image path is outside image root: {norm_local}")
+
+            rel_path = os.path.relpath(norm_local, norm_base).replace('\\', '/')
+            # URL 路径必须按 UTF-8 百分号编码；仅保留目录分隔符。
+            encoded_rel_path = urllib.parse.quote(rel_path, safe='/')
+            encoded_image_key = urllib.parse.quote(str(image_key), safe='')
+
+            if use_public_url:
+                return f"{public_base}/pw={encoded_image_key}/images/{encoded_rel_path}"
+            return f"{base_url}:{server_port}/pw={encoded_image_key}/images/{encoded_rel_path}"
         except Exception as e:
             logging.error(f"Error calculating relative path for URL: {e}")
-    
-    # Fallback to file URI if env vars are missing or error occurs
-    return "file:///" + local_path.replace("\\", "/")
 
-def process_bilibili_enhanced(video_input: str, lang_code: str | None = None, danmaku_num: int = 0, comment_num: int = 0, snapshot_at_times: list | None = None, need_subs: bool = True, need_pbp: bool = True, hd_snapshot: bool = False) -> dict:
+    # Fallback URI 同样需要编码空格、Unicode 和 URL 保留字符。
+    file_path = os.path.abspath(local_path).replace("\\", "/")
+    prefix = "file://" if file_path.startswith('/') else "file:///"
+    return prefix + urllib.parse.quote(file_path, safe='/:')
+
+def process_bilibili_enhanced(video_input: str, lang_code: str | None = None, danmaku_num: int = 0, comment_num: int = 0, snapshot_at_times: list | None = None, need_subs: bool | None = None, need_pbp: bool | None = None, hd_snapshot: bool = False) -> str:
     """
     Enhanced version of process_bilibili_url that handles short URLs, fetches danmaku/comments, snapshots, and PBP.
     Returns a dictionary suitable for VCP multimodal output.
     """
+    # 时间点截图默认仅取画面；调用者可显式开启字幕和高能进度条。
+    if need_subs is None:
+        need_subs = not bool(snapshot_at_times)
+    if need_pbp is None:
+        need_pbp = not bool(snapshot_at_times)
+
     # 1. Resolve short URL
     resolved_url = resolve_short_url(video_input)
     
-    # 2. Extract BVID
-    bvid, page = extract_bvid_and_page(resolved_url)
-    if not bvid:
-        return f"无法从输入提取 BV 号: {video_input}"
+    # 2. Normalize legacy av identifiers before using the existing BV-based pipeline.
+    resolved_url, page = resolve_video_input(resolved_url)
+    bvid, _ = extract_bvid_and_page(resolved_url)
     logging.info(f"Extracted BVID: {bvid}, Page: {page}")
 
-    user_cookie = os.environ.get('BILIBILI_COOKIE')
+    user_cookie = build_bilibili_cookie()
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Referer': f'https://www.bilibili.com/video/{bvid}/',
@@ -582,39 +1256,9 @@ def process_bilibili_enhanced(video_input: str, lang_code: str | None = None, da
         headers['Cookie'] = user_cookie
 
     # 3. Get Video Info (AID, CID, Title, Author)
-    aid, cid = None, None
-    video_title, video_author = None, None
-    try:
-        # We can use the view API to get both IDs and metadata
-        view_resp = requests.get("https://api.bilibili.com/x/web-interface/view", params={'bvid': bvid}, headers=headers, timeout=10)
-        view_data = view_resp.json()
-        if view_data.get('code') == 0:
-            data = view_data.get('data', {})
-            aid = str(data.get('aid'))
-            cid = str(data.get('cid'))
-            video_title = data.get('title')
-            video_author = data.get('owner', {}).get('name')
-            logging.info(f"Found AID: {aid}, CID: {cid}, Title: {video_title}, Author: {video_author} via View API")
-            # Override CID for multi-part videos
-            if page > 1:
-                page_cid = get_cid_for_page(bvid, page, headers)
-                if page_cid:
-                    cid = page_cid
-                    logging.info(f"Overrode CID to {cid} for page {page}")
-        else:
-            # Fallback to pagelist for CID if view API fails
-            logging.warning(f"View API failed (code {view_data.get('code')}), attempting pagelist for CID")
-            page_resp = requests.get(PAGELIST_API_URL, params={'bvid': bvid}, headers=headers, timeout=10)
-            page_data = page_resp.json()
-            if page_data.get('code') == 0 and page_data.get('data'):
-                idx = page - 1 if page > 0 else 0
-                if idx < len(page_data['data']):
-                    cid = str(page_data['data'][idx]['cid'])
-                else:
-                    cid = str(page_data['data'][0]['cid'])
-                logging.info(f"Found CID via pagelist fallback: {cid} (page {page})")
-    except Exception as e:
-        logging.error(f"Error getting video info: {e}")
+    video_info = fetch_video_info(bvid, page, headers)
+    aid, cid = video_info['aid'], video_info['cid']
+    video_title, video_author = video_info['title'], video_info['author']
 
     # 4. Concurrent fetching
     results = {}
@@ -623,7 +1267,7 @@ def process_bilibili_enhanced(video_input: str, lang_code: str | None = None, da
         future_subs = executor.submit(process_bilibili_url, resolved_url, lang_code) if need_subs else None
         
         # Fetch danmaku if requested
-        future_danmaku = executor.submit(fetch_danmaku, cid, danmaku_num, headers) if cid and danmaku_num > 0 else None
+        future_danmaku = executor.submit(fetch_danmaku, cid, danmaku_num, headers, bvid=bvid) if cid and danmaku_num > 0 else None
         
         # Fetch comments if requested
         future_comments = executor.submit(fetch_comments, aid, comment_num, headers) if aid and comment_num > 0 else None
@@ -652,10 +1296,21 @@ def process_bilibili_enhanced(video_input: str, lang_code: str | None = None, da
             # Prepare image directory in PROJECT_BASE_PATH
             project_base_path = os.environ.get('PROJECT_BASE_PATH', os.getcwd())
             
-            # Sub-directory based on video title for better organization
-            safe_title = sanitize_filename(video_title) if video_title else bvid
-            img_dir = os.path.join(project_base_path, "image", "bilibili", safe_title)
-            
+            # 公开图片 URL 使用纯 ASCII 的 BV 号目录，避免中文标题经过百分号编码后
+            # 形成超长 URL，减少模型上下文开销和复述 URL 时的出错概率。
+            safe_directory = sanitize_filename(bvid, max_length=64)
+
+            # 纵深防御：即使未来清洗规则被修改，最终路径也不得逃逸 bilibili 根目录。
+            bilibili_root = os.path.abspath(
+                os.path.join(project_base_path, "image", "bilibili")
+            )
+            img_dir = os.path.abspath(os.path.join(bilibili_root, safe_directory))
+            if os.path.commonpath([img_dir, bilibili_root]) != bilibili_root:
+                logging.error(
+                    f"Rejected unsafe snapshot directory derived from title: {video_title!r}"
+                )
+                img_dir = os.path.join(bilibili_root, bvid)
+
             try:
                 if not os.path.exists(img_dir):
                     os.makedirs(img_dir)
@@ -728,9 +1383,23 @@ def process_bilibili_enhanced(video_input: str, lang_code: str | None = None, da
 
                     if img_path:
                         accessible_url = get_accessible_url(img_path)
+                        # 核心健壮性设计：将小体积快照编码为内联 Base64 Data URI，
+                        # 彻底消除下游 API 网关（如 New-API/One-API）因将 localhost:6005 判定为非法内网端口而触发的 SSRF 500 报错，
+                        # 同时使公网远端大模型真正具备免网络穿透的视觉读图能力。
+                        b64_url = accessible_url
+                        try:
+                            import base64
+                            with open(img_path, "rb") as f_img:
+                                b64_data = base64.b64encode(f_img.read()).decode('ascii')
+                                b64_url = f"data:image/jpeg;base64,{b64_data}"
+                        except Exception as b64_err:
+                            logging.warning(f"Failed to encode snapshot to base64: {b64_err}")
+
                         images_to_add.append({
                             "type": "image_url",
-                            "image_url": {"url": accessible_url}
+                            "image_url": {"url": b64_url},
+                            "_snapshot_time": t_val,
+                            "_display_url": accessible_url
                         })
                         mode_label = "HD" if hd_snapshot and "hd_snapshot" in os.path.basename(img_path) else "雪碧图"
                         snapshot_text += f"- 时间点 {t_val}s 的快照已保存 [{mode_label}]: {os.path.basename(img_path)}\n"
@@ -765,8 +1434,10 @@ def process_bilibili_enhanced(video_input: str, lang_code: str | None = None, da
         else:
             text_parts.append("\n（未获取到字幕内容）")
     
-    if results['danmaku']:
-        text_parts.append("\n\n【热门弹幕】\n" + "\n".join(results['danmaku']))
+    if results['danmaku'] or getattr(results['danmaku'], 'summary', ''):
+        summary = getattr(results['danmaku'], 'summary', '')
+        text_parts.append("\n\n【弹幕（去重合并后随机采样）】\n"
+                          + (summary + '\n' if summary else '') + "\n".join(results['danmaku']))
     
     if results['comments']:
         text_parts.append("\n\n【热门评论】\n" + "\n".join(results['comments']))
@@ -779,15 +1450,33 @@ def process_bilibili_enhanced(video_input: str, lang_code: str | None = None, da
         
     full_text = "\n".join(text_parts).strip()
     
-    # Append HTML <img> tags for images to ensure they are rendered in the AI's response
-    # This follows the pattern in the provided Node.js example
-    if images_to_add:
-        full_text += "\n\n请务必使用以下 HTML <img> 标签将视频快照直接展示给用户：\n"
-        for img_obj in images_to_add:
-            img_url = img_obj["image_url"]["url"]
-            full_text += f'<img src="{img_url}" width="400" alt="Bilibili Snapshot">\n'
-    
-    return full_text
+    if not images_to_add:
+        return {"content": [{"type": "text", "text": full_text}]}
+
+    # 可分享的链接留在正文；内联图片只进入独立的 OpenAI image_url 内容块。
+    # 不允许在展示 URL 缺失时回退到 data URI，否则 Base64 会进入正文。
+    full_text += "\n\n【快照使用提示】\n以下快照已作为多模态图片提供，你可以直接结合画面理解视频。若你认为其中有有趣或精彩的画面，可在回复中酌情分享，不必逐张展示。"
+    for img_obj in images_to_add:
+        display_url = img_obj["_display_url"]
+        snapshot_time = img_obj["_snapshot_time"]
+        time_label = f"{snapshot_time:g}s" if isinstance(snapshot_time, (int, float)) else "未知时间"
+        full_text += f'\n- {time_label}: <img src="{display_url}" width="400" alt="Bilibili Snapshot">'
+
+    # 图片数据每次调用最多 10 张；保留所有可分享链接，不把 Base64 拼到文本里。
+    MAX_MULTIMODAL_IMAGES = 10
+    if len(images_to_add) > MAX_MULTIMODAL_IMAGES:
+        logging.info(f"Multimodal images capped to top {MAX_MULTIMODAL_IMAGES} to prevent context overflow.")
+    capped_images = images_to_add[:MAX_MULTIMODAL_IMAGES]
+
+    return {
+        "content": [
+            {"type": "text", "text": full_text},
+            *[
+                {"type": "image_url", "image_url": img["image_url"]}
+                for img in capped_images
+            ]
+        ]
+    }
 
 def search_bilibili(keyword: str, search_type: str = "video", page: int = 1) -> dict:
     """
@@ -795,7 +1484,7 @@ def search_bilibili(keyword: str, search_type: str = "video", page: int = 1) -> 
     search_type: 'video' 或 'bili_user'
     """
     logging.info(f"Searching Bilibili for '{keyword}' with type '{search_type}', page {page}")
-    user_cookie = os.environ.get('BILIBILI_COOKIE')
+    user_cookie = build_bilibili_cookie()
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Referer': 'https://www.bilibili.com/',
@@ -820,7 +1509,7 @@ def search_bilibili(keyword: str, search_type: str = "video", page: int = 1) -> 
         data = resp.json()
         
         if data.get('code') != 0:
-            return f"搜索失败: {data.get('message', '未知错误')}"
+            raise RuntimeError(f"搜索失败: {data.get('message', '未知错误')}")
         
         results = data.get('data', {}).get('result', [])
         if not results:
@@ -859,15 +1548,19 @@ def search_bilibili(keyword: str, search_type: str = "video", page: int = 1) -> 
         return "\n\n".join(clean_results)
     except Exception as e:
         logging.error(f"Error during Bilibili search: {e}")
-        return f"搜索出错: {e}"
+        raise RuntimeError(f"搜索出错: {e}") from e
 
 def get_up_videos(mid: str, pn: int = 1, ps: int = 30) -> dict:
     """获取指定 UP 主的所有投稿视频 BV 号"""
-    logging.info(f"Fetching videos for UP mid: {mid}, page {pn}")
-    user_cookie = os.environ.get('BILIBILI_COOKIE')
+    mid_str = str(mid).strip()
+    if not mid_str.isdigit():
+        raise ValueError(f"获取 UP 主视频失败: UP主ID(mid) 必须是纯数字字符串，您输入的是: '{mid}'")
+
+    logging.info(f"Fetching videos for UP mid: {mid_str}, page {pn}")
+    user_cookie = build_bilibili_cookie()
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Referer': f'https://space.bilibili.com/{mid}/video',
+        'Referer': f'https://space.bilibili.com/{mid_str}/video',
     }
     if user_cookie:
         headers['Cookie'] = user_cookie
@@ -877,7 +1570,7 @@ def get_up_videos(mid: str, pn: int = 1, ps: int = 30) -> dict:
         return {"error": "Failed to get WBI keys for space search"}
 
     params = {
-        'mid': mid,
+        'mid': mid_str,
         'pn': pn,
         'ps': ps,
         'order': 'pubdate'
@@ -890,13 +1583,13 @@ def get_up_videos(mid: str, pn: int = 1, ps: int = 30) -> dict:
         data = resp.json()
         
         if data.get('code') != 0:
-            return f"获取 UP 主视频失败: {data.get('message', '未知错误')}"
+            raise RuntimeError(f"获取 UP 主视频失败: {data.get('message', '未知错误')}")
         
         vlist = data.get('data', {}).get('list', {}).get('vlist', [])
         if not vlist:
             return "该 UP 主暂无投稿视频。"
         
-        clean_results = [f"--- UP主 (MID: {mid}) 的投稿视频 (第 {pn} 页) ---"]
+        clean_results = [f"--- UP主 (MID: {mid_str}) 的投稿视频 (第 {pn} 页) ---"]
         for item in vlist:
             title = item.get('title', '无标题')
             bvid = item.get('bvid', '未知')
@@ -909,7 +1602,7 @@ def get_up_videos(mid: str, pn: int = 1, ps: int = 30) -> dict:
         return "\n\n".join(clean_results)
     except Exception as e:
         logging.error(f"Error fetching UP videos: {e}")
-        return f"获取视频列表出错: {e}"
+        raise RuntimeError(f"获取视频列表出错: {e}") from e
 
 # --- Main execution for VCP Synchronous Plugin ---
 
@@ -920,7 +1613,7 @@ def process_bilibili_url(video_input: str, lang_code: str | None = None) -> str:
     Accepts a language code for subtitle selection.
     Returns plain text subtitle content or an empty string on failure.
     """
-    user_cookie = os.environ.get('BILIBILI_COOKIE')
+    user_cookie = build_bilibili_cookie()
 
     if user_cookie:
         logging.info("Using cookie from BILIBILI_COOKIE environment variable.")
@@ -950,12 +1643,17 @@ def process_bilibili_url(video_input: str, lang_code: str | None = None) -> str:
         try:
             subtitle_data = json.loads(subtitle_json_string)
             if isinstance(subtitle_data, dict) and 'body' in subtitle_data and isinstance(subtitle_data['body'], list):
+                # Check for login credential expiration error
+                if '_error' in subtitle_data and subtitle_data['_error'] == 'SESSDATA_EXPIRED':
+                    error_msg = "【字幕获取失败】B站登录凭证未配置或已失效（-101）。请在 config.env 或环境变量中配置有效的 BILIBILI_COOKIE（需包含 SESSDATA）。"
+                    logging.warning(error_msg)
+                    return error_msg
                 # Extract content with timestamp
                 lines = [f"[{item.get('from', 0):.2f}] {item.get('content', '')}" for item in subtitle_data['body'] if isinstance(item, dict)]
                 processed_text = "\n".join(lines).strip()
                 logging.info(f"Successfully processed subtitle text for BVID {bvid}. Length: {len(processed_text)}")
                 if processed_text:
-                    processed_text += "\n\n——以上内容来自VCP-STT语音识别转文本，可能存在谐音错别字内容，请自行甄别"
+                    processed_text += "\n\n——以上内容来自Bilibili视频字幕（CC/AI生成），可能存在谐音或错别字，请自行甄别"
                 return processed_text
             else:
                 logging.warning(f"Subtitle JSON for BVID {bvid} has unexpected structure or is missing 'body'. Raw: {subtitle_json_string[:100]}...")
@@ -976,6 +1674,10 @@ def handle_single_request(data: dict):
     """Handles a single request dictionary and returns the result data."""
     action = data.get('action', 'fetch_video')
     
+    valid_actions = {'fetch_video', 'search', 'get_up_videos'}
+    if action not in valid_actions:
+        raise ValueError(f"不支持的 action 参数: '{action}'。可用的 actions 包含: {sorted(list(valid_actions))}")
+    
     if action == 'search':
         keyword = data.get('keyword')
         if not keyword:
@@ -995,8 +1697,20 @@ def handle_single_request(data: dict):
     else: # Default: fetch_video
         url = data.get('url')
         lang = data.get('lang')
-        danmaku_num = int(data.get('danmaku_num', 0))
-        comment_num = int(data.get('comment_num', 0))
+        if not lang:
+            lang = read_config_value('BILIBILI_SUB_LANG') or None
+        # Robust integer parsing with default fallbacks and sensible upper/lower bounds
+        try:
+            danmaku_num = int(data.get('danmaku_num', 0))
+            danmaku_num = max(0, min(danmaku_num, 1000))
+        except (ValueError, TypeError):
+            danmaku_num = 0
+
+        try:
+            comment_num = int(data.get('comment_num', 0))
+            comment_num = max(0, min(comment_num, 100))
+        except (ValueError, TypeError):
+            comment_num = 0
         
         # Parse snapshot_at_times if provided (comma separated string or list)
         snapshots_raw = data.get('snapshots')
@@ -1004,22 +1718,29 @@ def handle_single_request(data: dict):
         if isinstance(snapshots_raw, list):
             snapshot_at_times = snapshots_raw
         elif isinstance(snapshots_raw, str) and snapshots_raw.strip():
-            snapshot_at_times = [s.strip() for s in snapshots_raw.split(',')]
+            snapshot_at_times = [s.strip() for s in snapshots_raw.split(',') if s.strip()]
 
         if not url:
             raise ValueError("Missing required argument: url")
 
-        need_subs = data.get('need_subs', True)
+        # Robust boolean parsing
+        need_subs = data.get('need_subs', not bool(snapshot_at_times))
         if isinstance(need_subs, str):
-            need_subs = need_subs.lower() != 'false'
+            need_subs = need_subs.strip().lower() not in ('false', '0', 'no', 'off', '')
+        else:
+            need_subs = bool(need_subs)
 
-        need_pbp = data.get('need_pbp', True)
+        need_pbp = data.get('need_pbp', not bool(snapshot_at_times))
         if isinstance(need_pbp, str):
-            need_pbp = need_pbp.lower() != 'false'
+            need_pbp = need_pbp.strip().lower() not in ('false', '0', 'no', 'off', '')
+        else:
+            need_pbp = bool(need_pbp)
             
         hd_snapshot = data.get('hd_snapshot', False)
         if isinstance(hd_snapshot, str):
-            hd_snapshot = hd_snapshot.lower() in ('true', '1', 'yes')
+            hd_snapshot = hd_snapshot.strip().lower() in ('true', '1', 'yes', 'on')
+        else:
+            hd_snapshot = bool(hd_snapshot)
 
         return process_bilibili_enhanced(url, lang_code=lang, danmaku_num=danmaku_num, comment_num=comment_num, snapshot_at_times=snapshot_at_times, need_subs=need_subs, need_pbp=need_pbp, hd_snapshot=hd_snapshot)
 
@@ -1034,34 +1755,52 @@ if __name__ == "__main__":
         input_data = json.loads(input_data_raw)
         
         # Check for serial/batch calls (command1, command2, etc.)
-        is_serial = any(key.startswith('command') or key.startswith('url') and key[3:].isdigit() for key in input_data)
+        # Note: If single request contains keys with digits like danmaku_num, they shouldn't trigger misdetection.
+        is_serial = any(
+            (key.startswith('command') and key[len('command'):].isdigit()) or 
+            (key.startswith('url') and key[len('url'):].isdigit()) 
+            for key in input_data
+        )
         
         if is_serial:
             logging.info("Detected serial/batch request.")
-            results = []
+            content = []
             # Find all indices
             indices = sorted(list(set([re.findall(r'\d+', k)[0] for k in input_data.keys() if re.findall(r'\d+', k)])))
             if not indices: # Fallback if no digits found but suspected serial
                 indices = ['']
 
+            # 批量调用共享图片上限，避免多个任务合并后撑爆多模态请求体。
+            remaining_images = 10
             for idx in indices:
                 # Extract parameters for this index
                 sub_data = {k.replace(idx, ''): v for k, v in input_data.items() if k.endswith(idx)}
-                # Map 'urlX' to 'url' etc. if needed, handle_single_request expects clean keys
                 try:
                     res = handle_single_request(sub_data)
-                    results.append(f"--- 任务 {idx} 结果 ---\n{res if isinstance(res, str) else json.dumps(res, indent=2, ensure_ascii=False)}")
+                    content.append({"type": "text", "text": f"--- 任务 {idx} 结果 ---"})
+                    if isinstance(res, dict) and isinstance(res.get("content"), list):
+                        for part in res["content"]:
+                            if part.get("type") == "text":
+                                content.append({"type": "text", "text": part["text"]})
+                            elif part.get("type") == "image_url" and remaining_images > 0:
+                                content.append({"type": "image_url", "image_url": part["image_url"]})
+                                remaining_images -= 1
+                    else:
+                        content.append({"type": "text", "text": res if isinstance(res, str) else json.dumps(res, ensure_ascii=False)})
                 except Exception as e:
-                    results.append(f"--- 任务 {idx} 失败 ---\n错误: {e}")
-            
-            combined_res = "\n\n".join(results)
-            output = {"status": "success", "result": combined_res}
+                    content.append({"type": "text", "text": f"--- 任务 {idx} 失败 ---\n错误: {e}"})
+
+            output = {"status": "success", "result": {"content": content}}
         else:
             result_data = handle_single_request(input_data)
+            if not isinstance(result_data, dict) or not isinstance(result_data.get("content"), list):
+                result_data = {"content": [{"type": "text", "text": result_data if isinstance(result_data, str) else json.dumps(result_data, ensure_ascii=False)}]}
             output = {"status": "success", "result": result_data}
 
     except (json.JSONDecodeError, ValueError) as e:
         output = {"status": "error", "error": f"Input Error: {e}"}
+    except VideoInfoError as e:
+        output = {"status": "error", "error": str(e)}
     except Exception as e:
         logging.exception("An unexpected error occurred during plugin execution.")
         output = {"status": "error", "error": f"An unexpected error occurred: {e}"}

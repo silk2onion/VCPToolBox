@@ -6,8 +6,43 @@ const path = require('path');
 const projectBasePath = process.env.PROJECT_BASE_PATH;
 // Get config variables passed by PluginManager
 const httpUrl = process.env.VarHttpUrl;
+const httpsUrl = process.env.VarHttpsUrl || '';
+const usePublicUrl = ['true', '1'].includes(String(process.env.USE_PUBLIC_URL || 'false').trim().toLowerCase());
 const fileKey = process.env.File_Key;
 const port = process.env.PORT;
+
+function parseExtensionWhitelist(rawValue) {
+    if (!rawValue || !rawValue.trim()) {
+        return null;
+    }
+
+    const extensions = rawValue
+        .split(',')
+        .map(extension => extension.trim().toLowerCase())
+        .filter(Boolean)
+        .map(extension => extension.startsWith('.') ? extension : `.${extension}`);
+
+    return extensions.length > 0 ? new Set(extensions) : null;
+}
+
+function parseMaxFilesPerDirectory(rawValue) {
+    if (!rawValue || !rawValue.trim()) {
+        return Infinity;
+    }
+
+    const parsedValue = Number.parseInt(rawValue, 10);
+    if (!Number.isInteger(parsedValue) || parsedValue < 0) {
+        console.error(
+            `[FileListGenerator] Warning: invalid MAX_FILES_PER_DIRECTORY="${rawValue}", no limit will be applied.`
+        );
+        return Infinity;
+    }
+
+    return parsedValue;
+}
+
+const extensionWhitelist = parseExtensionWhitelist(process.env.FILE_EXTENSION_WHITELIST);
+const maxFilesPerDirectory = parseMaxFilesPerDirectory(process.env.MAX_FILES_PER_DIRECTORY);
 
 if (!projectBasePath) {
     console.error("[FileListGenerator] Error: PROJECT_BASE_PATH environment variable not set.");
@@ -21,6 +56,54 @@ const SPECIAL_DIRS_MAP = {
     'fluxgen': path.join(projectBasePath, 'image', 'fluxgen')
 };
 
+function isAllowedFile(fileName) {
+    return !extensionWhitelist || extensionWhitelist.has(path.extname(fileName).toLowerCase());
+}
+
+/**
+ * Reads and orders entries in one directory. Directories are retained, while
+ * files are filtered by extension and limited to the newest modification times.
+ * @param {string} dirPath - The path to the directory to read.
+ * @returns {Promise<Array<{entry: import('fs').Dirent, mtimeMs: number}>>}
+ */
+async function getVisibleEntries(dirPath) {
+    const entries = await fs.readdir(dirPath, { withFileTypes: true });
+    const directories = [];
+    const files = [];
+
+    await Promise.all(entries.map(async entry => {
+        if (entry.isDirectory()) {
+            directories.push({ entry, mtimeMs: 0 });
+            return;
+        }
+
+        if (!entry.isFile() || !isAllowedFile(entry.name)) {
+            return;
+        }
+
+        try {
+            const stats = await fs.stat(path.join(dirPath, entry.name));
+            files.push({ entry, mtimeMs: stats.mtimeMs });
+        } catch (error) {
+            if (error.code !== 'ENOENT') {
+                console.error(
+                    `[FileListGenerator] Warning: cannot stat "${path.join(dirPath, entry.name)}": ${error.message}`
+                );
+            }
+        }
+    }));
+
+    directories.sort((left, right) =>
+        left.entry.name.localeCompare(right.entry.name, undefined, { sensitivity: 'base' })
+    );
+    files.sort((left, right) =>
+        right.mtimeMs - left.mtimeMs ||
+        left.entry.name.localeCompare(right.entry.name, undefined, { sensitivity: 'base' })
+    );
+
+    return directories.concat(files.slice(0, maxFilesPerDirectory));
+}
+
 /**
  * Recursively scans a directory and builds a tree-like string representation.
  * @param {string} dirPath - The path to the directory to scan.
@@ -30,9 +113,9 @@ const SPECIAL_DIRS_MAP = {
 async function generateDirectoryTree(dirPath, prefix = '') {
     let tree = '';
     try {
-        const entries = await fs.readdir(dirPath, { withFileTypes: true });
+        const entries = await getVisibleEntries(dirPath);
         for (let i = 0; i < entries.length; i++) {
-            const entry = entries[i];
+            const { entry } = entries[i];
             const isLast = i === entries.length - 1;
             const connector = isLast ? '└── ' : '├── ';
             const newPrefix = prefix + (isLast ? '    ' : '│   ');
@@ -95,9 +178,12 @@ async function main() {
     let finalOutput = '';
     if (contentGenerated) {
         let usageExample = '';
-        if (httpUrl && port && fileKey) {
+        const serverBaseUrl = usePublicUrl
+            ? String(httpsUrl || httpUrl || '').trim().replace(/\/+$/, '')
+            : (httpUrl && port ? `${String(httpUrl).trim().replace(/\/+$/, '')}:${port}` : '');
+        if (serverBaseUrl && fileKey) {
             const exampleFileName = "doubaogen/example.png"; // Use a more predictable example
-            usageExample = `\n\n# 如何使用这些文件:\n# 你可以通过拼接URL来访问这些文件，格式如下：\n# ${httpUrl}:${port}/pw=${fileKey}/files/[文件路径]\n# 例如，访问'${exampleFileName}'的URL是：\n# ${httpUrl}:${port}/pw=${fileKey}/files/${exampleFileName}`;
+            usageExample = `\n\n# 如何使用这些文件:\n# 你可以通过拼接URL来访问这些文件，格式如下：\n# ${serverBaseUrl}/pw=${fileKey}/files/[文件路径]\n# 例如，访问'${exampleFileName}'的URL是：\n# ${serverBaseUrl}/pw=${fileKey}/files/${exampleFileName}`;
         } else {
             usageExample = `\n\n# 使用说明: (部分环境变量缺失，无法生成完整URL示例)`;
         }
