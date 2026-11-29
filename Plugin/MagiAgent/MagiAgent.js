@@ -247,7 +247,11 @@ async function sendCompletionCallback(meeting) {
         }
         return;
     }
-    const callbackUrl = `${serverConfig.CALLBACK_BASE_URL}/MagiAgent/${meeting.id}`;
+    if (!serverConfig.Key) {
+        console.error('[MagiAgent] Server Key not configured; completion callback was not sent.');
+        return;
+    }
+    const callbackUrl = `${serverConfig.CALLBACK_BASE_URL.replace(/\/+$/, '')}/MagiAgent/${encodeURIComponent(meeting.id)}`;
     try {
         const resultPayload = await formatMeetingResult(meeting);
         const callbackPayload = {
@@ -259,7 +263,12 @@ async function sendCompletionCallback(meeting) {
         };
         console.log(`[MagiAgent] Sending completion callback for meeting ${meeting.id} to ${callbackUrl}`);
         await axios.post(callbackUrl, callbackPayload, {
-            headers: { 'Content-Type': 'application/json' }
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${serverConfig.Key}`
+            },
+            timeout: 15000,
+            maxRedirects: 0
         });
         console.log(`[MagiAgent] Callback for meeting ${meeting.id} sent successfully.`);
     } catch (error) {
@@ -340,7 +349,14 @@ async function formatMeetingResult(meeting, summary_only = false) {
             result += `${meeting.summary}\n\n`;
         }
     }
-    const imageUrlBase = `${serverConfig.VarHttpUrl}:${serverConfig.PORT}`;
+    const usePublicUrl = ['true', '1'].includes(
+        String(pluginConfig.USE_PUBLIC_URL ?? serverConfig.USE_PUBLIC_URL ?? process.env.USE_PUBLIC_URL ?? 'false').trim().toLowerCase()
+    );
+    const httpsBase = String(pluginConfig.VarHttpsUrl || serverConfig.VarHttpsUrl || process.env.VarHttpsUrl || '').trim().replace(/\/+$/, '');
+    const httpBase = String(pluginConfig.VarHttpUrl || serverConfig.VarHttpUrl || process.env.VarHttpUrl || '').trim().replace(/\/+$/, '');
+    const imageUrlBase = usePublicUrl
+        ? (httpsBase || httpBase)
+        : (serverConfig.PORT ? `${httpBase}:${serverConfig.PORT}` : httpBase);
     const imageName = meeting.resolved ? 'MagiResolved.gif' : 'MagiUnresolved.gif';
     const password = serverConfig.File_Key ? `/pw=${serverConfig.File_Key}` : '';
     const imageUrl = `${imageUrlBase}${password}/images/magi/${imageName}`;
