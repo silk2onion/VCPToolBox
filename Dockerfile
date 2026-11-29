@@ -1,33 +1,34 @@
 # =================================================================
 # Stage 1: Build Stage - 用于编译和安装所有依赖
 # =================================================================
-FROM node:22-alpine AS build
+FROM node:22-bookworm-slim AS build
 
 # 设置工作目录
 WORKDIR /usr/src/app
 
 # 安装所有运行时和编译时依赖
-RUN apk add --no-cache \
-  tzdata \
-  python3 \
-  py3-pip \
-  build-base \
-  gfortran \
-  musl-dev \
-  lapack-dev \
-  openblas-dev \
-  jpeg-dev \
-  zlib-dev \
-  freetype-dev \
-  python3-dev \
-  linux-headers \
-  libffi-dev \
-  openssl-dev \
-  ffmpeg \
-  curl \
-  git
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    tzdata \
+    python3 \
+    python3-pip \
+    python3-dev \
+    build-essential \
+    gfortran \
+    pkg-config \
+    liblapack-dev \
+    libopenblas-dev \
+    libjpeg-dev \
+    zlib1g-dev \
+    libfreetype6-dev \
+    libffi-dev \
+    libssl-dev \
+    ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 
-# 通过 rustup 安装 Rust 工具链（Alpine 3.20+ 已移除 rust/cargo 包）
+# 通过 rustup 安装 Rust 工具链
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
 ENV PATH="/root/.cargo/bin:${PATH}"
 
@@ -108,33 +109,32 @@ RUN find Plugin -name package.json -exec sh -c ' \
 # =================================================================
 # Stage 2: Production Stage - 最终的轻量运行环境
 # =================================================================
-FROM node:22-alpine
+FROM node:22-bookworm-slim
 
 # 设置工作目录
 WORKDIR /usr/src/app
 
 # 仅安装运行时的系统依赖
 # 添加 chromium 及其所需依赖，以供 UrlFetch (Puppeteer) 工具使用
-RUN apk add --no-cache \
-  chromium \
-  nss \
-  freetype \
-  harfbuzz \
-  ttf-freefont \
-  tzdata \
-  python3 \
-  openblas \
-  jpeg-dev \
-  zlib-dev \
-  freetype-dev \
-  libffi \
-  ffmpeg
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    chromium \
+    fonts-freefont-ttf \
+    tzdata \
+    python3 \
+    libopenblas0 \
+    libjpeg62-turbo \
+    zlib1g \
+    libfreetype6 \
+    libffi8 \
+    ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 # 设置 PYTHONPATH 环境变量，让 Python 能找到我们安装的依赖
 ENV PYTHONPATH=/usr/src/app/pydeps
-ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium-browser
+ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 
 # 设置时区：依赖于运行时传入的 TZ 环境变量（例如 docker-compose.yml 中的配置）。
-# 基础镜像 node:22-alpine 已安装 tzdata，运行时设置 TZ 即可生效。
+# 运行镜像已安装 tzdata，运行时设置 TZ 即可生效。
 
 # 从构建阶段复制应用代码和 node_modules
 COPY --from=build /usr/src/app/node_modules ./node_modules
@@ -147,7 +147,9 @@ COPY --from=build /usr/src/app/routes ./routes
 COPY --from=build /usr/src/app/modules ./modules
 COPY --from=build /usr/src/app/scripts/migrate-tdb-formats.js ./scripts/migrate-tdb-formats.js
 COPY --from=build /usr/src/app/requirements.txt ./
-# 复制容器内编译的 Rust N-API 向量引擎（含新生成的 musl .node 产物）
+COPY scripts/check-tdb-image.js ./scripts/check-tdb-image.js
+RUN node scripts/check-tdb-image.js
+# 复制容器内编译的 Rust N-API 向量引擎（含新生成的 GNU/Linux .node 产物）
 # 必须显式 COPY：否则未使用 bind mount 的用户运行时 require('./rust-vexus-lite')
 # 会失败，触发 KnowledgeBaseManager.js 的 process.exit(1)。
 COPY --from=build /usr/src/app/rust-vexus-lite ./rust-vexus-lite
