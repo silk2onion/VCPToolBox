@@ -1,0 +1,7 @@
+{
+  "manifestVersion":"1.0.0","name":"ContactUser","displayName":"联系用户","version":"0.1.0",
+  "description":"按用户最近真实发言的设备投递一条新的主动消息。","pluginType":"hybridservice",
+  "entryPoint":{"script":"index.js"},"communication":{"protocol":"direct"},
+  "configSchema":{"CONTACT_DEVICE_BINDINGS":"string","CONTACT_SHARED_TOPICS":"boolean"},
+  "capabilities":{"invocationCommands":[{"commandIdentifier":"ContactUser","description":"需要主动联系用户时调用。maid 填自己的绑定名，topic_name 填新话题标题，initial_message 填正文。共享模式：先用 command=ListTopics、maid 查询共享话题的标题与 ID；新开话题填 topic_name，追加已有话题填 topic_id；initial_message 是消息正文。delivery_id 是同一业务操作的不变标识，心跳自动绑定该次触发。delivered 表示已写入；queued、awaiting_receipt 或 unknown 不要改 ID 重发。"}]}
+}

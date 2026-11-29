@@ -322,6 +322,13 @@ class ChatCompletionHandler {
   }
 
   async handle(req, res, forceShowVCP = false) {
+    const run = req.headers?.['x-vcp-heartbeat-run'];
+    const contact = run && this.config.pluginManager?.getServiceModule?.('ContactUser');
+    const dispatch = () => this.handleChat(req,res,forceShowVCP);
+    return contact ? contact.inRun(run,dispatch) : dispatch();
+  }
+
+  async handleChat(req, res, forceShowVCP = false) {
     const {
       apiUrl,
       apiKey,
@@ -356,6 +363,18 @@ class ChatCompletionHandler {
     if (clientIp && clientIp.substr(0, 7) === '::ffff:') {
       clientIp = clientIp.substr(7);
     }
+
+    const activity = req.body.vcpchatExtensions?.contactActivity;
+    if (activity) {
+      delete req.body.vcpchatExtensions.contactActivity;
+      if (!Object.keys(req.body.vcpchatExtensions).length) delete req.body.vcpchatExtensions;
+    }
+    const contact = activity && pluginManager.getServiceModule?.('ContactUser');
+    contact?.observe(activity);
+    const finishTurn = contact?.beginTurn(activity);
+    const sharedStream = req.body.stream === true && finishTurn ? contact.openStream(activity,res) : null;
+    if (sharedStream?.handled) return;
+    if (sharedStream) res = sharedStream.response;
 
     const id = req.body.requestId || req.body.messageId;
     const abortController = new AbortController();
@@ -752,8 +771,11 @@ class ChatCompletionHandler {
       };
 
       if (isUpstreamStreaming) {
-        await new StreamHandler(context).handle(req, res, firstAiAPIResponse);
+        const output = finishTurn ? require('./sharedReplyOutput')(res, sharedStream?.append,
+          text => finishTurn({completed:true, aiText:text, sharedStream:!!sharedStream})) : res;
+        await new StreamHandler(context).handle(req, output, firstAiAPIResponse);
       } else {
+        if (finishTurn) context.sharedTurn = {finish: text => finishTurn({completed:true, aiText:text, sharedStream:!!sharedStream})};
         await new NonStreamHandler(context).handle(req, res, firstAiAPIResponse);
       }
     } catch (error) {
@@ -842,6 +864,7 @@ class ChatCompletionHandler {
         }
       }
     } finally {
+      sharedStream?.close();
       if (id) {
         const requestData = activeRequests.get(id);
         if (requestData) {

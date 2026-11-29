@@ -42,6 +42,7 @@
     "md5": "^2.3.0",
     "mime-types": "^3.0.1",
     "node-cache": "^5.1.2",
+    "node-cron": "^4.2.1",
     "node-fetch": "^3.3.2",
     "node-imap": "^0.9.6",
     "node-schedule": "^2.1.1",
