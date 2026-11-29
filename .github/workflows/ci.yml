@@ -38,5 +38,6 @@ jobs:
       with:
         context: .
         file: ./Dockerfile
+        build-args: ALPINE_MIRROR_HOST=dl-cdn.alpinelinux.org
         push: false # 在 PR 检查和 main 分支构建时不推送镜像
         tags: lioensky/vcptoolbox:latest # 替换为您的 Docker Hub 用户名/组织名和镜像名

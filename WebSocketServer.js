@@ -483,6 +483,15 @@ function handleDistributedServerMessage(serverId, message) {
     }
     writeLog(`Received message from Distributed Server ${serverId}: ${JSON.stringify(message).substring(0, 200)}...`);
     switch (message.type) {
+        case 'shared_delete_request':
+        case 'shared_delete_applied':
+            if (message.data && distributedServers.get(serverId)?.capabilities?.sharedDeletes === 1)
+                pluginManager.getServiceModule('ContactUser')?.peerDelete(serverId,message.data,message.type === 'shared_delete_applied');
+            break;
+        case 'shared_stream_subscribe':
+            if (distributedServers.get(serverId)?.capabilities?.sharedStreams === 1)
+                pluginManager.getServiceModule('ContactUser')?.resubscribe(serverId);
+            break;
         case 'register_tools':
             const serverEntry = distributedServers.get(serverId);
             if (serverEntry && message.data && Array.isArray(message.data.tools)) {
@@ -490,6 +499,8 @@ function handleDistributedServerMessage(serverId, message) {
                 const externalTools = message.data.tools.filter(t => t.name !== 'internal_request_file');
                 pluginManager.registerDistributedTools(serverId, externalTools);
                 serverEntry.tools = externalTools.map(t => t.name);
+                serverEntry.capabilities = message.data.capabilities || {};
+                pluginManager.getServiceModule('ContactUser')?.wake();
                 distributedServers.set(serverId, serverEntry);
                 writeLog(`Registered ${externalTools.length} external tools from server ${serverId}.`);
             }
@@ -562,7 +573,7 @@ async function executeDistributedTool(serverIdOrName, toolName, toolArgs, timeou
     }
 
     if (!server || server.ws.readyState !== WebSocket.OPEN) {
-        throw new Error(`Distributed server ${serverIdOrName} is not connected or ready.`);
+        throw Object.assign(new Error(`Distributed server ${serverIdOrName} is not connected or ready.`), {contactNotSent:true});
     }
 
     const requestId = generateClientId();
@@ -613,7 +624,19 @@ function broadcastToAdminPanel(data) {
     }
 }
 
+function sendSharedFrame(id, capability, type, data) {
+    const peer = distributedServers.get(id);
+    if (peer?.ws.readyState !== WebSocket.OPEN || peer.capabilities?.[capability] !== 1) return false;
+    peer.ws.send(JSON.stringify({type,data}));
+    return true;
+}
+
 module.exports = {
+    getDistributedServerSnapshot: () => Array.from(distributedServers, ([serverId, peer]) => ({
+        serverId, capabilities:peer.capabilities, tools:peer.tools, connected:peer.ws.readyState===WebSocket.OPEN
+    })),
+    sendSharedStream: (id, data) => sendSharedFrame(id,'sharedStreams','shared_stream',data),
+    sendSharedControl: (id, type, data) => sendSharedFrame(id,'sharedDeletes',type,data),
     initialize,
     beginDrain,
     setPluginManager,

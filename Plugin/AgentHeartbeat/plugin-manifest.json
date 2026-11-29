@@ -1,0 +1,29 @@
+{
+  "manifestVersion": "1.0.0",
+  "name": "AgentHeartbeat",
+  "displayName": "Agent 心跳调度器",
+  "version": "1.2.0",
+  "description": "用定时任务唤起指定 Agent，支持任务配置、取消和手动触发。",
+  "author": "VCPToolBox",
+  "pluginType": "hybridservice",
+  "entryPoint": {
+    "script": "AgentHeartbeat.js"
+  },
+  "communication": {
+    "protocol": "direct"
+  },
+  "configSchema": {
+    "HEARTBEAT_TIMEZONE": "string",
+    "HEARTBEAT_DEFAULT_MAX_TOKENS": "integer",
+    "HEARTBEAT_DEFAULT_TIMEOUT_MS": "integer",
+    "HEARTBEAT_DELEGATION_MAX_ROUNDS": "integer"
+  },
+  "capabilities": {
+    "invocationCommands": [
+      {
+        "commandIdentifier": "AgentHeartbeat",
+        "description": "[AgentHeartbeat 心跳调度器] 管理基于 cron 的 Agent 定时任务。通过 command 字段指定操作类型。\n\n可用的 command 值：\n- AddHeartbeat: 注册新的心跳任务\n- RemoveHeartbeat: 移除心跳任务（若正在执行会先取消）\n- ListHeartbeats: 列出所有心跳任务及运行状态\n- ToggleHeartbeat: 启用/禁用心跳任务\n- TriggerNow: 立即触发心跳任务（会检查重复执行）\n- CancelTask: 取消正在执行中的任务\n\n使用格式：\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」AgentHeartbeat「末」,\ncommand:「始」AddHeartbeat「末」,\nid:「始」(必需) 任务唯一标识符，如 patrol_daily「末」,\nagent_name:「始」(必需) 目标 Agent 名称（agent_map.json 中的 key 或 AgentAssistant config.env 中配置的 Agent 名称）「末」,\ncron:「始」(必需) cron 表达式，如 '0 3 * * *' 表示每天凌晨3点「末」,\ntask_prompt:「始」(必需) 发送给 Agent 的任务指令「末」,\nenabled:「始」(可选) 是否启用，默认 true「末」,\nmax_tokens:「始」(可选) 单次执行的 Token 上限，默认 4096「末」,\nresult_handler:「始」(可选) 结果处理方式：silent / diary / notify，默认 diary「末」\n<<<[END_TOOL_REQUEST]>>>\n\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」AgentHeartbeat「末」,\ncommand:「始」RemoveHeartbeat「末」,\nid:「始」(必需) 任务标识符「末」\n<<<[END_TOOL_REQUEST]>>>\n\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」AgentHeartbeat「末」,\ncommand:「始」ListHeartbeats「末」\n<<<[END_TOOL_REQUEST]>>>\n\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」AgentHeartbeat「末」,\ncommand:「始」ToggleHeartbeat「末」,\nid:「始」(必需) 任务标识符「末」,\nenabled:「始」(必需) true 或 false「末」\n<<<[END_TOOL_REQUEST]>>>\n\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」AgentHeartbeat「末」,\ncommand:「始」TriggerNow「末」,\nid:「始」(必需) 任务标识符「末」\n<<<[END_TOOL_REQUEST]>>>\n\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」AgentHeartbeat「末」,\ncommand:「始」CancelTask「末」,\nid:「始」(必需) 要取消的任务标识符「末」\n<<<[END_TOOL_REQUEST]>>>\n\ncron 表达式速查：0 3 * * * = 每天凌晨3点 | 0 4 * * 1 = 每周一凌晨4点 | */30 * * * * = 每30分钟 | 0 */6 * * * = 每6小时"
+      }
+    ]
+  }
+}

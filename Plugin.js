@@ -19,6 +19,7 @@ const PREPROCESSOR_ORDER_FILE = path.join(__dirname, 'preprocessor_order.json');
 class PluginManager extends EventEmitter {
     constructor() {
         super();
+        this.nodeToolManifests = new Map();
         this.plugins = new Map(); // 存储所有插件（本地和分布式）
         this.staticPlaceholderValues = new Map();
         this.scheduledJobs = new Map();
@@ -572,6 +573,7 @@ class PluginManager extends EventEmitter {
                     initialConfig.PROJECT_BASE_PATH = this.projectBasePath;
 
                     const dependencies = { vcpLogFunctions: this.getVCPLogFunctions() };
+                    if (manifest.name === "ContactUser") dependencies.pluginManager = this;
 
                     // --- 注入 VectorDBManager ---
                     if (manifest.name === 'RAGDiaryPlugin') {
@@ -703,8 +705,9 @@ class PluginManager extends EventEmitter {
         };
     }
 
-    async processToolCall(toolName, toolArgs, requestIp = null) {
-        const plugin = this.plugins.get(toolName);
+    async processToolCall(toolName, toolArgs, requestIp = null, contactServerId = null) {
+        const plugin = contactServerId ? this.nodeToolManifests.get(contactServerId)?.get(toolName) : this.plugins.get(toolName);
+        if (contactServerId && !plugin) throw Object.assign(new Error('Paired device is no longer registered'), {contactNotSent:true});
         if (!plugin) {
             throw new Error(`[PluginManager] Plugin "${toolName}" not found for tool call.`);
         }
@@ -926,7 +929,7 @@ class PluginManager extends EventEmitter {
             if (!errorObject.timestamp) {
                 errorObject.timestamp = _getFormattedLocalTimestamp();
             }
-            throw new Error(JSON.stringify(errorObject));
+            throw Object.assign(new Error(JSON.stringify(errorObject)), e.contactNotSent ? {contactNotSent:true} : {});
         }
     }
 
@@ -1240,12 +1243,15 @@ class PluginManager extends EventEmitter {
     }
     // --- 新增分布式插件管理方法 ---
     registerDistributedTools(serverId, tools) {
+        const manifests = new Map();
+        this.nodeToolManifests.set(serverId, manifests);
         if (this.debugMode) console.log(`[PluginManager] Registering ${tools.length} tools from distributed server: ${serverId}`);
         for (const toolManifest of tools) {
             if (!toolManifest.name || !toolManifest.pluginType || !toolManifest.entryPoint) {
                 if (this.debugMode) console.warn(`[PluginManager] Invalid manifest from ${serverId} for tool '${toolManifest.name}'. Skipping.`);
                 continue;
             }
+            manifests.set(toolManifest.name, {...toolManifest, isDistributed:true, serverId});
             if (this.plugins.has(toolManifest.name)) {
                 if (this.debugMode) console.warn(`[PluginManager] Distributed tool '${toolManifest.name}' from ${serverId} conflicts with an existing tool. Skipping.`);
                 continue;
@@ -1267,6 +1273,7 @@ class PluginManager extends EventEmitter {
     }
 
     unregisterAllDistributedTools(serverId) {
+        this.nodeToolManifests.delete(serverId);
         if (this.debugMode) console.log(`[PluginManager] Unregistering all tools from distributed server: ${serverId}`);
         let unregisteredCount = 0;
         const unregisteredPluginNames = [];

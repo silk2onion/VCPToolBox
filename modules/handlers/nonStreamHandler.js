@@ -296,6 +296,7 @@ class NonStreamHandler {
 
     if (writeChatLog) writeChatLog(originalBody, chatLogs);
     if (!res.writableEnded && !res.destroyed) {
+      if (!abortController?.signal.aborted) this.context.sharedTurn?.finish(finalContentForClient);
       res.send(Buffer.from(JSON.stringify(finalJsonResponse)));
     }
     await handleDiaryFromAIResponse(firstResponseRawDataForClientAndDiary);

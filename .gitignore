@@ -220,3 +220,9 @@ rust-vexus-lite/target/
 VCPDistributedServer
 # XiaohongshuFetch config
 Plugin/XiaohongshuFetch/config.env
+
+# Local device bindings, journals, background reply jobs and scheduler state
+/AppData/ContactUser/
+/PluginData/VChatReplySync/
+/Plugin/AgentHeartbeat/heartbeat_config.json
+/Plugin/AgentHeartbeat/heartbeat_history.json
